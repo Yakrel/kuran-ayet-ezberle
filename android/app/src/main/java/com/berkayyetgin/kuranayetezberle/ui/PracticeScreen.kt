@@ -193,18 +193,17 @@ fun PracticeScreen(viewModel: PracticeViewModel = hiltViewModel()) {
     AppTheme(darkTheme = resolvedDarkTheme) {
         val onPlayClick: () -> Unit = {
             val session = state.sessionState
-            val isIdle = session is PlaybackSessionState.Idle ||
-                session is PlaybackSessionState.Stopped ||
-                session is PlaybackSessionState.Completed
+            val isRestartable = session !is PlaybackSessionState.Active &&
+                session !is PlaybackSessionState.PausedByUser
 
             if (
-                isIdle &&
+                isRestartable &&
                 !state.isPlaybackSetCached &&
                 state.settings.showDownloadPrompt &&
                 !state.settings.autoDownload
             ) {
                 showDownloadPrompt = true
-            } else if (isIdle) {
+            } else if (isRestartable) {
                 runNotificationAction { viewModel.start() }
             } else {
                 viewModel.pauseOrResume()
@@ -276,6 +275,7 @@ fun PracticeScreen(viewModel: PracticeViewModel = hiltViewModel()) {
 
         if (showDownloadPrompt) {
             DownloadPromptDialog(
+                isLoopMode = state.isLoopMode,
                 surahName = if (state.isLoopMode) "Sure listesi" else state.selectedSurah?.name,
                 onDownloadAndPlay = { doNotShowAgain ->
                     if (doNotShowAgain) viewModel.setShowDownloadPrompt(false)
@@ -555,6 +555,7 @@ private fun TopBarChip(
 private fun CacheStatusButton(
     surahName: String?,
     isCached: Boolean,
+    canDownload: Boolean,
     downloadState: DownloadState,
     onDownload: () -> Unit,
 ) {
@@ -567,7 +568,7 @@ private fun CacheStatusButton(
 
     Surface(
         onClick = onDownload,
-        enabled = !isCached && inProgress == null,
+        enabled = canDownload && !isCached && inProgress == null,
         shape = RoundedCornerShape(8.dp),
         color = if (isCached) {
             MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
@@ -737,6 +738,7 @@ private fun PlaybackBar(
                     CacheStatusButton(
                         surahName = if (state.isLoopMode) "Liste" else state.selectedSurah?.name,
                         isCached = state.isPlaybackSetCached,
+                        canDownload = if (state.isLoopMode) state.loopSurahIds.isNotEmpty() else state.selectedSurah != null,
                         downloadState = state.downloadState,
                         onDownload = onDownloadClick,
                     )
@@ -798,6 +800,7 @@ private fun PlaybackBar(
 
 @Composable
 private fun DownloadPromptDialog(
+    isLoopMode: Boolean,
     surahName: String?,
     onDownloadAndPlay: (Boolean) -> Unit,
     onJustPlay: (Boolean) -> Unit,
@@ -810,7 +813,13 @@ private fun DownloadPromptDialog(
         title = { Text("${surahName ?: "Sure"} indirilsin mi?") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Bu sure cihazda hazır değil. Çevrimdışı dinlemek ve kota tasarrufu için şimdi indirebilirsin.")
+                Text(
+                    if (isLoopMode) {
+                        "Bu listedeki bazı sureler cihazda hazır değil. Çevrimdışı dinlemek ve kota tasarrufu için şimdi indirebilirsin."
+                    } else {
+                        "Bu sure cihazda hazır değil. Çevrimdışı dinlemek ve kota tasarrufu için şimdi indirebilirsin."
+                    }
+                )
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.clickable { doNotShowAgain = !doNotShowAgain }

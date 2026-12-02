@@ -26,6 +26,7 @@ import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
 import java.util.UUID
+import kotlin.coroutines.cancellation.CancellationException
 
 class DownloadAllSurahsWorker(
     appContext: Context,
@@ -84,6 +85,8 @@ class DownloadAllSurahsWorker(
                 )
             }
         }.getOrElse { error ->
+            // "İptal" must cancel the work, not be turned into a retry/failure result.
+            if (error is CancellationException) throw error
             if (runAttemptCount < MAX_RETRY_COUNT && error !is InsufficientStorageException) {
                 Result.retry()
             } else {

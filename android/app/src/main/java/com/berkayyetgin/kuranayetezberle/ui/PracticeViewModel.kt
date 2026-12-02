@@ -506,15 +506,9 @@ class PracticeViewModel @Inject constructor(
             return@launch
         }
 
-        val cachedSurahCount = cachedSurahCount()
-        val isSelectedSurahCached = withContext(Dispatchers.IO) { audioCacheRepository.isCached(audio) }
-        mutableUiState.update {
-            it.copy(
-                downloadState = DownloadState.Done(successCount = 1, failureCount = 0),
-                isSelectedSurahCached = isSelectedSurahCached,
-                cachedSurahCount = cachedSurahCount,
-            )
-        }
+        val verified = withContext(Dispatchers.IO) { audioCacheRepository.isCached(audio) }
+        publishDownloadResult(verified = verified, successCount = 1)
+        if (!verified) return@launch
         val currentState = mutableUiState.value
         if (
             playAfterDownload &&
@@ -568,38 +562,38 @@ class PracticeViewModel @Inject constructor(
         observedAllDownloadId = null
         when (finished.state) {
             WorkInfo.State.SUCCEEDED -> {
-                val currentAudio = runCatching { selectedSurahPlaybackAudio() }.getOrNull()
-                val selectedCached = currentAudio?.let { audioCacheRepository.isCached(it) } ?: false
-                val cachedCount = cachedSurahCount()
-                val loopState = mutableUiState.value
-                val loopCached = computeLoopCached(loopState.loopSurahIds, loopState.settings.reciterId)
+                val cache = cacheSnapshot()
                 mutableUiState.update {
-                    it.copy(
+                    it.withCache(cache).copy(
                         downloadState = DownloadState.Done(
                             successCount = finished.outputData.getInt(
                                 DownloadAllSurahsWorker.KEY_SUCCESS_COUNT,
-                                cachedCount,
+                                cache.cachedSurahCount,
                             ),
                             failureCount = finished.outputData.getInt(
                                 DownloadAllSurahsWorker.KEY_FAILURE_COUNT,
                                 0,
                             ),
                         ),
-                        isSelectedSurahCached = selectedCached,
-                        isLoopCached = loopCached,
-                        cachedSurahCount = cachedCount,
                     )
                 }
             }
-            WorkInfo.State.FAILED -> mutableUiState.update {
-                it.copy(
-                    downloadState = DownloadState.Idle,
-                    error = finished.outputData.getString(DownloadAllSurahsWorker.KEY_ERROR)
-                        ?: "İndirme tamamlanamadı.",
-                )
+            // Failed or cancelled runs may still have finished some surahs; refresh the cache stats.
+            WorkInfo.State.FAILED -> {
+                val cache = cacheSnapshot()
+                mutableUiState.update {
+                    it.withCache(cache).copy(
+                        downloadState = DownloadState.Idle,
+                        error = finished.outputData.getString(DownloadAllSurahsWorker.KEY_ERROR)
+                            ?: "İndirme tamamlanamadı.",
+                    )
+                }
             }
-            WorkInfo.State.CANCELLED -> mutableUiState.update {
-                it.copy(downloadState = DownloadState.Idle)
+            WorkInfo.State.CANCELLED -> {
+                val cache = cacheSnapshot()
+                mutableUiState.update {
+                    it.withCache(cache).copy(downloadState = DownloadState.Idle)
+                }
             }
             else -> Unit
         }
@@ -608,15 +602,52 @@ class PracticeViewModel @Inject constructor(
     fun clearCache() = viewModelScope.launch {
         stopIfSessionStarted()
         runCatching { audioCacheRepository.clear() }
-            .onSuccess {
-                mutableUiState.update {
-                    it.copy(
-                        isSelectedSurahCached = false,
-                        isLoopCached = false,
-                    )
-                }
-            }
             .onFailure { setError(it) }
+        val cache = cacheSnapshot()
+        mutableUiState.update { it.withCache(cache) }
+    }
+
+    /** Cache flags of the current selection, the current loop and the current reciter. */
+    private data class CacheSnapshot(
+        val isSelectedSurahCached: Boolean,
+        val isLoopCached: Boolean,
+        val cachedSurahCount: Int,
+    )
+
+    private suspend fun cacheSnapshot(): CacheSnapshot = withContext(Dispatchers.IO) {
+        val state = mutableUiState.value
+        CacheSnapshot(
+            isSelectedSurahCached = runCatching {
+                audioCacheRepository.isCached(selectedSurahPlaybackAudio())
+            }.getOrDefault(false),
+            isLoopCached = computeLoopCached(state.loopSurahIds, state.settings.reciterId),
+            cachedSurahCount = cachedSurahCount(),
+        )
+    }
+
+    private fun PracticeUiState.withCache(cache: CacheSnapshot): PracticeUiState = copy(
+        isSelectedSurahCached = cache.isSelectedSurahCached,
+        isLoopCached = cache.isLoopCached,
+        cachedSurahCount = cache.cachedSurahCount,
+    )
+
+    /**
+     * Publishes the outcome of a user-triggered download. A download that finished but is not usable
+     * for playback is reported as an error and never as success: success would let auto-download
+     * play-after-download re-trigger the same download forever.
+     */
+    private suspend fun publishDownloadResult(verified: Boolean, successCount: Int) {
+        val cache = cacheSnapshot()
+        mutableUiState.update {
+            it.withCache(cache).copy(
+                downloadState = if (verified) {
+                    DownloadState.Done(successCount = successCount, failureCount = 0)
+                } else {
+                    DownloadState.Idle
+                },
+                error = if (verified) it.error else UNVERIFIED_DOWNLOAD_MESSAGE,
+            )
+        }
     }
 
     private suspend fun reloadSelectedSurah() {
@@ -641,7 +672,7 @@ class PracticeViewModel @Inject constructor(
                     reciterId = requestedState.settings.reciterId,
                 )
             }.getOrNull()
-            val isCached = audio?.let { audioCacheRepository.isCached(it) } ?: false
+            val isCached = audio?.let { withContext(Dispatchers.IO) { audioCacheRepository.isCached(it) } } ?: false
             val loopCached = if (requestedState.isLoopMode) {
                 computeLoopCached(requestedState.loopSurahIds, requestedState.settings.reciterId)
             } else {
@@ -880,6 +911,7 @@ class PracticeViewModel @Inject constructor(
     private suspend fun downloadLoopSurahs(playAfterDownload: Boolean) {
         val requested = mutableUiState.value
         val surahIds = requested.loopSurahIds
+        if (surahIds.isEmpty()) return
         val reciterId = requested.settings.reciterId
         val label = "${surahIds.size} sure indiriliyor"
         mutableUiState.update { it.copy(downloadState = DownloadState.InProgress(label = label)) }
@@ -904,25 +936,17 @@ class PracticeViewModel @Inject constructor(
                 IllegalStateException("$it sure indirilemedi. Bağlantını kontrol edip tekrar dene.")
             }
         if (failure != null) {
+            // Some surahs may have finished before the failure; keep the cache stats truthful.
+            val cache = cacheSnapshot()
             mutableUiState.update {
-                it.copy(downloadState = DownloadState.Idle, error = downloadErrorMessage(failure))
+                it.withCache(cache).copy(downloadState = DownloadState.Idle, error = downloadErrorMessage(failure))
             }
             return
         }
 
-        val cachedSurahCount = cachedSurahCount()
-        val loopCached = computeLoopCached(surahIds, reciterId)
-        val selectedCached = runCatching {
-            audioCacheRepository.isCached(selectedSurahPlaybackAudio())
-        }.getOrDefault(false)
-        mutableUiState.update {
-            it.copy(
-                downloadState = DownloadState.Done(successCount = surahIds.size, failureCount = 0),
-                isSelectedSurahCached = selectedCached,
-                isLoopCached = loopCached,
-                cachedSurahCount = cachedSurahCount,
-            )
-        }
+        val verified = computeLoopCached(surahIds, reciterId)
+        publishDownloadResult(verified = verified, successCount = surahIds.size)
+        if (!verified) return
         val current = mutableUiState.value
         if (
             playAfterDownload &&
@@ -959,5 +983,10 @@ class PracticeViewModel @Inject constructor(
             is PlaybackSessionState.Active, is PlaybackSessionState.PausedByUser -> playbackCoordinator.stop()
             else -> Unit
         }
+    }
+
+    private companion object {
+        const val UNVERIFIED_DOWNLOAD_MESSAGE =
+            "İndirilen ses doğrulanamadı. Önbelleği temizleyip tekrar dene."
     }
 }

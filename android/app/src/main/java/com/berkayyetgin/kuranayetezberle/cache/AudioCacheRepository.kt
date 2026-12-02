@@ -15,6 +15,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.cancellation.CancellationException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resume
@@ -23,6 +24,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -54,7 +57,7 @@ class AudioCacheRepository @Inject constructor(
 
     /** Returns true when the surah audio is fully downloaded and passes validation. */
     fun isCached(audio: SurahAudio): Boolean =
-        AudioCachePolicy.isValidCachedAudio(cachedFile(audio), audio)
+        AudioCachePolicy.isValidCachedAudio(cachedFile(audio))
 
     fun isCached(audio: AyahAudioSource): Boolean =
         AudioCachePolicy.isValidCachedAyahAudio(cachedFile(audio))
@@ -66,8 +69,8 @@ class AudioCacheRepository @Inject constructor(
 
     /**
      * Returns the local file URI when the surah is fully cached, or the remote URL for network
-     * streaming when it is not. Any stale or partial local file is cleaned up before returning
-     * the network URL.
+     * streaming when it is not. Invalid local files are left for [download] to replace; resolving a
+     * URI must never destroy a download.
      *
      * **Important:** Callers must surface the streaming vs. cached state to the user via [isCached].
      * Never use this in a silent fallback path — the UI must indicate whether audio is being
@@ -75,11 +78,9 @@ class AudioCacheRepository @Inject constructor(
      */
     fun resolvePlaybackUri(audio: SurahAudio): String {
         val cached = cachedFile(audio)
-        return if (AudioCachePolicy.isValidCachedAudio(cached, audio)) {
+        return if (AudioCachePolicy.isValidCachedAudio(cached)) {
             cached.toURI().toString()
         } else {
-            // Delete any corrupt / partial file so that a fresh download can succeed later.
-            if (cached.exists()) cached.delete()
             audio.url
         }
     }
@@ -89,8 +90,6 @@ class AudioCacheRepository @Inject constructor(
         return if (AudioCachePolicy.isValidCachedAyahAudio(cached)) {
             cached.toURI().toString()
         } else {
-            if (cached.exists()) cached.delete()
-            AudioCachePolicy.sizeMetadataFileFor(cached).delete()
             audio.url
         }
     }
@@ -102,10 +101,11 @@ class AudioCacheRepository @Inject constructor(
     ): File = downloadFile(
         target = cachedFile(audio),
         url = audio.url,
-        knownExpectedBytes = audio.audioSize.takeIf { it > 0L },
-        isValidCache = { AudioCachePolicy.isValidCachedAudio(it, audio) },
+        // Bundled audio_size does not match the CDN files; only the server's length is trusted.
+        knownExpectedBytes = null,
+        isValidCache = AudioCachePolicy::isValidCachedAudio,
         isCompleteDownload = AudioCachePolicy::isCompleteDownloadedAudio,
-        writeSizeMetadata = false,
+        writeSizeMetadata = true,
         onProgress = onProgress,
         emptyBodyMessage = "Ses dosyası boş döndü.",
         incompleteMessage = "Ses dosyası eksik indi. Bağlantını kontrol edip tekrar dene.",
@@ -145,42 +145,55 @@ class AudioCacheRepository @Inject constructor(
             val temp = AudioCachePolicy.tempFileFor(target)
 
             downloadLimiter.withPermit {
-                val partialBytes = temp.takeIf { it.isFile }?.length() ?: 0L
-                val request = Request.Builder()
-                    .url(url)
-                    .apply { if (partialBytes > 0L) header("Range", "bytes=$partialBytes-") }
-                    .build()
-                client.executeCancellable(request).use { response ->
-                    if (response.code == HTTP_RANGE_NOT_SATISFIABLE) {
-                        temp.delete()
-                        error("Kısmi indirme sunucuyla uyuşmadı; yeniden denenecek.")
-                    }
-                    if (!response.isSuccessful) {
-                        error("Ses dosyası indirilemedi (HTTP ${response.code}).")
-                    }
-                    val body = response.body ?: error(emptyBodyMessage)
-                    val append = response.code == HTTP_PARTIAL_CONTENT && partialBytes > 0L
-                    if (!append) temp.delete()
-                    val startingBytes = if (append) partialBytes else 0L
-                    val responseBytes = body.contentLength().takeIf { it > 0L }
-                    val expectedBytes = contentRangeTotal(response.header("Content-Range"))
-                        ?: responseBytes?.plus(startingBytes)
-                        ?: knownExpectedBytes
-                    val requiredBytes = expectedBytes?.minus(startingBytes)?.coerceAtLeast(0L)
-                        ?: responseBytes
-                    requiredBytes?.let(::ensureAvailableSpace)
-
-                    body.byteStream().use { input ->
-                        FileOutputStream(temp, append).use { output ->
-                            input.copyToWithProgress(
-                                output = output,
-                                startingBytes = startingBytes,
-                                expectedBytes = expectedBytes,
-                                onProgress = onProgress,
-                            )
+                var retriedAfterRangeMismatch = false
+                while (true) {
+                    val partialBytes = temp.takeIf { it.isFile }?.length() ?: 0L
+                    val request = Request.Builder()
+                        .url(url)
+                        .apply { if (partialBytes > 0L) header("Range", "bytes=$partialBytes-") }
+                        .build()
+                    val retryFresh = client.executeCancellable(request).use { response ->
+                        if (
+                            response.code == HTTP_RANGE_NOT_SATISFIABLE &&
+                            partialBytes > 0L &&
+                            !retriedAfterRangeMismatch
+                        ) {
+                            temp.delete()
+                            return@use true
                         }
+                        if (!response.isSuccessful) {
+                            error("Ses dosyası indirilemedi (HTTP ${response.code}).")
+                        }
+                        val body = response.body ?: error(emptyBodyMessage)
+                        val append = response.code == HTTP_PARTIAL_CONTENT && partialBytes > 0L
+                        if (!append) temp.delete()
+                        val startingBytes = if (append) partialBytes else 0L
+                        val responseBytes = body.contentLength().takeIf { it > 0L }
+                        val expectedBytes = contentRangeTotal(response.header("Content-Range"))
+                            ?: responseBytes?.plus(startingBytes)
+                            ?: knownExpectedBytes
+                        val requiredBytes = expectedBytes?.minus(startingBytes)?.coerceAtLeast(0L)
+                            ?: responseBytes
+                        requiredBytes?.let(::ensureAvailableSpace)
+
+                        body.byteStream().use { input ->
+                            FileOutputStream(temp, append).use { output ->
+                                input.copyToWithProgress(
+                                    output = output,
+                                    startingBytes = startingBytes,
+                                    expectedBytes = expectedBytes,
+                                    onProgress = onProgress,
+                                )
+                            }
+                        }
+                        check(isCompleteDownload(temp, expectedBytes)) { incompleteMessage }
+                        false
                     }
-                    check(isCompleteDownload(temp, expectedBytes)) { incompleteMessage }
+                    if (retryFresh) {
+                        retriedAfterRangeMismatch = true
+                        continue
+                    }
+                    break
                 }
                 check(temp.renameTo(target)) { "Ses dosyası kaydedilemedi." }
                 if (writeSizeMetadata) {
@@ -235,33 +248,12 @@ class AudioCacheRepository @Inject constructor(
 
 
     /**
-     * Downloads all [items] with at most 4 parallel connections.
+     * Downloads all [items] with at most [MAX_PARALLEL_DOWNLOADS] parallel connections.
      *
      * Each item is **independently error-isolated**: a failure for one surah does not cancel
      * the remaining downloads. Returns a [DownloadAllResult] with the per-outcome counts so the
-     * caller can surface partial-success information to the user.
+     * caller can surface partial-success information to the user. Cancellation is not swallowed.
      */
-    suspend fun downloadAll(
-        items: List<SurahAudio>,
-        onItemCompleted: ((completedCount: Int, totalCount: Int) -> Unit)? = null,
-    ): DownloadAllResult = coroutineScope {
-        val limiter = Semaphore(permits = MAX_PARALLEL_DOWNLOADS)
-        val completed = AtomicInteger(0)
-        val results = items.map { audio ->
-            async(Dispatchers.IO) {
-                limiter.withPermit {
-                    runCatching { download(audio) }
-                        .also { onItemCompleted?.invoke(completed.incrementAndGet(), items.size) }
-                }
-            }
-        }.awaitAll()
-        throwIfStorageIsInsufficient(results)
-        DownloadAllResult(
-            successCount = results.count { it.isSuccess },
-            failureCount = results.count { it.isFailure },
-        )
-    }
-
     suspend fun downloadAllPlayback(
         items: List<PlaybackAudio>,
         onItemCompleted: ((completedCount: Int, totalCount: Int) -> Unit)? = null,
@@ -272,6 +264,7 @@ class AudioCacheRepository @Inject constructor(
             async(Dispatchers.IO) {
                 limiter.withPermit {
                     runCatching { download(audio) }
+                        .onFailure { if (it is CancellationException) throw it }
                         .also { onItemCompleted?.invoke(completed.incrementAndGet(), items.size) }
                 }
             }
@@ -311,7 +304,8 @@ class AudioCacheRepository @Inject constructor(
             })
         }
 
-    private fun InputStream.copyToWithProgress(
+    /** Copies the body while honouring cancellation, so "İptal" stops a large surah mid-stream. */
+    private suspend fun InputStream.copyToWithProgress(
         output: OutputStream,
         startingBytes: Long,
         expectedBytes: Long?,
@@ -320,6 +314,7 @@ class AudioCacheRepository @Inject constructor(
         val buffer = ByteArray(8 * 1024)
         var downloadedBytes = startingBytes
         while (true) {
+            currentCoroutineContext().ensureActive()
             val read = read(buffer)
             if (read < 0) break
             output.write(buffer, 0, read)
@@ -338,7 +333,7 @@ class AudioCacheRepository @Inject constructor(
 }
 
 /**
- * Result returned by [AudioCacheRepository.downloadAll].
+ * Result returned by [AudioCacheRepository.downloadAllPlayback].
  * Partial success is possible: check [failureCount] to inform the user of any failed downloads.
  */
 data class DownloadAllResult(val successCount: Int, val failureCount: Int)

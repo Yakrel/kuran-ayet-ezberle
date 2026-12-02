@@ -30,6 +30,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(UnstableApi::class)
 @Singleton
@@ -52,7 +53,7 @@ class PlaybackCoordinator @Inject constructor(
     private var positionTicker: Job? = null
     private var rangeEndMessage: PlayerMessage? = null
 
-    fun start(
+    suspend fun start(
         audio: PlaybackAudio,
         ayahs: List<AyahWithDetails>,
         range: AyahRange,
@@ -60,38 +61,29 @@ class PlaybackCoordinator @Inject constructor(
         speed: Float,
         surahName: String = "Kuran-ı Kerim",
     ) {
-        surahLoop = null
-        cancelRangeEndMessage()
-        this.ayahs = ayahs
-        this.range = range
-        this.rangeAyahs = ayahs.filter { it.number in range.startAyah..range.endAyah }
-        this.playbackAudio = audio
-        check(rangeAyahs.isNotEmpty()) { "Unsupported data: selected ayah range is missing." }
-
-        val exoPlayer = playerHolder.player
-        exoPlayer.removeListener(playbackStateListener)
-        exoPlayer.addListener(playbackStateListener)
-
-        when (audio) {
-            is FullSurahPlaybackAudio -> {
-                val start = ayahs.firstOrNull { it.number == range.startAyah }
-                    ?: error("Unsupported data: start ayah timing is missing.")
-                val metadata = MediaMetadata.Builder()
-                    .setTitle(surahName)
-                    .setArtist("Ayet ${range.startAyah} - ${range.endAyah}")
-                    .build()
-                val mediaItem = MediaItem.Builder()
-                    .setUri(cacheRepository.resolvePlaybackUri(audio.audio))
-                    .setMediaMetadata(metadata)
-                    .build()
-                exoPlayer.setMediaItem(mediaItem)
-                exoPlayer.prepare()
-                exoPlayer.playbackParameters = PlaybackParameters(speed)
-                exoPlayer.seekTo(start.fromMs)
-                scheduleRangeEndMessage()
-            }
-            is AyahFilesPlaybackAudio -> {
-                val mediaItems = audio.ayahs.map { ayahAudio ->
+        val resolvedRangeAyahs = ayahs.filter { it.number in range.startAyah..range.endAyah }
+        check(resolvedRangeAyahs.isNotEmpty()) { "Unsupported data: selected ayah range is missing." }
+        val fullSurahStartMs = if (audio is FullSurahPlaybackAudio) {
+            ayahs.firstOrNull { it.number == range.startAyah }?.fromMs
+                ?: error("Unsupported data: start ayah timing is missing.")
+        } else {
+            null
+        }
+        val mediaItems = withContext(Dispatchers.IO) {
+            when (audio) {
+                is FullSurahPlaybackAudio -> {
+                    val metadata = MediaMetadata.Builder()
+                        .setTitle(surahName)
+                        .setArtist("Ayet ${range.startAyah} - ${range.endAyah}")
+                        .build()
+                    listOf(
+                        MediaItem.Builder()
+                            .setUri(cacheRepository.resolvePlaybackUri(audio.audio))
+                            .setMediaMetadata(metadata)
+                            .build(),
+                    )
+                }
+                is AyahFilesPlaybackAudio -> audio.ayahs.map { ayahAudio ->
                     val metadata = MediaMetadata.Builder()
                         .setTitle(surahName)
                         .setArtist("Ayet ${ayahAudio.ayahNumber}")
@@ -102,23 +94,48 @@ class PlaybackCoordinator @Inject constructor(
                         .setMediaMetadata(metadata)
                         .build()
                 }
-                check(mediaItems.isNotEmpty()) { "Unsupported data: selected ayah audio range is missing." }
-                exoPlayer.setMediaItems(mediaItems)
-                exoPlayer.prepare()
-                exoPlayer.playbackParameters = PlaybackParameters(speed)
             }
         }
-        context.startService(Intent(context, PracticePlaybackService::class.java))
-        sessionController.start(range, repeatCount, speed)
-        exoPlayer.play()
-        if (audio is FullSurahPlaybackAudio) startPositionTicker()
+        check(mediaItems.isNotEmpty()) { "Unsupported data: selected ayah audio range is missing." }
+
+        withContext(Dispatchers.Main.immediate) {
+            surahLoop = null
+            cancelRangeEndMessage()
+            this@PlaybackCoordinator.ayahs = ayahs
+            this@PlaybackCoordinator.range = range
+            this@PlaybackCoordinator.rangeAyahs = resolvedRangeAyahs
+            this@PlaybackCoordinator.playbackAudio = audio
+
+            val exoPlayer = playerHolder.player
+            exoPlayer.removeListener(playbackStateListener)
+            exoPlayer.addListener(playbackStateListener)
+
+            when (audio) {
+                is FullSurahPlaybackAudio -> {
+                    exoPlayer.setMediaItem(mediaItems.first())
+                    exoPlayer.prepare()
+                    exoPlayer.playbackParameters = PlaybackParameters(speed)
+                    exoPlayer.seekTo(checkNotNull(fullSurahStartMs))
+                    scheduleRangeEndMessage()
+                }
+                is AyahFilesPlaybackAudio -> {
+                    exoPlayer.setMediaItems(mediaItems)
+                    exoPlayer.prepare()
+                    exoPlayer.playbackParameters = PlaybackParameters(speed)
+                }
+            }
+            context.startService(Intent(context, PracticePlaybackService::class.java))
+            sessionController.start(range, repeatCount, speed)
+            exoPlayer.play()
+            if (audio is FullSurahPlaybackAudio) startPositionTicker()
+        }
     }
 
     /**
      * Plays whole surahs back to back as one playlist; one pass over the playlist is one repeat.
      * [ayahsBySurah] drives the active-ayah highlight for full-surah audio (ayah timings).
      */
-    fun startSurahs(
+    suspend fun startSurahs(
         audios: List<PlaybackAudio>,
         ayahsBySurah: Map<Int, List<AyahWithDetails>>,
         surahNames: Map<Int, String>,
@@ -126,53 +143,57 @@ class PlaybackCoordinator @Inject constructor(
         speed: Float,
     ) {
         check(audios.isNotEmpty()) { "Unsupported data: no surah selected." }
-        cancelRangeEndMessage()
-        ayahs = emptyList()
-        rangeAyahs = emptyList()
-        range = null
-        surahLoop = SurahLoop(audios, ayahsBySurah)
-        playbackAudio = audios.first()
-
-        val exoPlayer = playerHolder.player
-        exoPlayer.removeListener(playbackStateListener)
-        exoPlayer.addListener(playbackStateListener)
-
-        val mediaItems = audios.flatMapIndexed { index, audio ->
-            val title = surahNames[audio.surahId] ?: "Sure ${audio.surahId}"
-            val position = "Sure ${index + 1}/${audios.size}"
-            when (audio) {
-                is FullSurahPlaybackAudio -> listOf(
-                    MediaItem.Builder()
-                        .setMediaId(audio.surahId.toString())
-                        .setUri(cacheRepository.resolvePlaybackUri(audio.audio))
-                        .setMediaMetadata(
-                            MediaMetadata.Builder().setTitle(title).setArtist(position).build(),
-                        )
-                        .build(),
-                )
-                is AyahFilesPlaybackAudio -> audio.ayahs.map { ayahAudio ->
-                    MediaItem.Builder()
-                        .setMediaId("${ayahAudio.surahId}:${ayahAudio.ayahNumber}")
-                        .setUri(cacheRepository.resolvePlaybackUri(ayahAudio))
-                        .setMediaMetadata(
-                            MediaMetadata.Builder()
-                                .setTitle(title)
-                                .setArtist("$position • Ayet ${ayahAudio.ayahNumber}")
-                                .build(),
-                        )
-                        .build()
+        val mediaItems = withContext(Dispatchers.IO) {
+            audios.flatMapIndexed { index, audio ->
+                val title = surahNames[audio.surahId] ?: "Sure ${audio.surahId}"
+                val position = "Sure ${index + 1}/${audios.size}"
+                when (audio) {
+                    is FullSurahPlaybackAudio -> listOf(
+                        MediaItem.Builder()
+                            .setMediaId(audio.surahId.toString())
+                            .setUri(cacheRepository.resolvePlaybackUri(audio.audio))
+                            .setMediaMetadata(
+                                MediaMetadata.Builder().setTitle(title).setArtist(position).build(),
+                            )
+                            .build(),
+                    )
+                    is AyahFilesPlaybackAudio -> audio.ayahs.map { ayahAudio ->
+                        MediaItem.Builder()
+                            .setMediaId("${ayahAudio.surahId}:${ayahAudio.ayahNumber}")
+                            .setUri(cacheRepository.resolvePlaybackUri(ayahAudio))
+                            .setMediaMetadata(
+                                MediaMetadata.Builder()
+                                    .setTitle(title)
+                                    .setArtist("$position • Ayet ${ayahAudio.ayahNumber}")
+                                    .build(),
+                            )
+                            .build()
+                    }
                 }
             }
         }
         check(mediaItems.isNotEmpty()) { "Unsupported data: selected surah audio is missing." }
-        exoPlayer.setMediaItems(mediaItems)
-        exoPlayer.prepare()
-        exoPlayer.playbackParameters = PlaybackParameters(speed)
-        exoPlayer.seekTo(0, 0L)
-        context.startService(Intent(context, PracticePlaybackService::class.java))
-        sessionController.start(PracticeTarget.Surahs(audios.map { it.surahId }), repeatCount, speed)
-        exoPlayer.play()
-        if (audios.first() is FullSurahPlaybackAudio) startPositionTicker()
+
+        withContext(Dispatchers.Main.immediate) {
+            cancelRangeEndMessage()
+            ayahs = emptyList()
+            rangeAyahs = emptyList()
+            range = null
+            surahLoop = SurahLoop(audios, ayahsBySurah)
+            playbackAudio = audios.first()
+
+            val exoPlayer = playerHolder.player
+            exoPlayer.removeListener(playbackStateListener)
+            exoPlayer.addListener(playbackStateListener)
+            exoPlayer.setMediaItems(mediaItems)
+            exoPlayer.prepare()
+            exoPlayer.playbackParameters = PlaybackParameters(speed)
+            exoPlayer.seekTo(0, 0L)
+            context.startService(Intent(context, PracticePlaybackService::class.java))
+            sessionController.start(PracticeTarget.Surahs(audios.map { it.surahId }), repeatCount, speed)
+            exoPlayer.play()
+            if (audios.first() is FullSurahPlaybackAudio) startPositionTicker()
+        }
     }
 
     fun pause() {

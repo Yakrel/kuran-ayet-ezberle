@@ -10,7 +10,9 @@ object AudioCachePolicy {
      * Prevents accepting empty, zero-byte, or severely truncated downloads as legitimate cache hits.
      */
     private const val MIN_VALID_SIZE_BYTES = 50 * 1024L // 50 KB
-    private const val MIN_VALID_AYAH_SIZE_BYTES = 8 * 1024L // 8 KB
+    // Short 64 kbps ayahs (e.g. Maher Al-Muaiqly 89:1 = 6.1 KB, 103:1 = 6.5 KB) can be under 8 KB;
+    // completeness is enforced by exact Content-Length / .size verification.
+    private const val MIN_VALID_AYAH_SIZE_BYTES = 1024L // 1 KB
 
     fun tempFileFor(target: File): File = File(target.parentFile, "${target.name}.tmp")
 
@@ -22,21 +24,33 @@ object AudioCachePolicy {
     fun cacheFileName(audio: AyahAudioSource): String =
         "${audio.reciterId}-${audio.surahId}-${audio.ayahNumber}.mp3"
 
-    fun isValidCachedAudio(file: File, audio: SurahAudio): Boolean {
+    /**
+     * A full-surah file only reaches its final name after the download was verified against the
+     * server's Content-Length/Content-Range and atomically renamed from its `.tmp` file, so the
+     * server-verified size persisted next to it is the source of truth.
+     *
+     * The bundled `audio_size` metadata is deliberately NOT used here: it does not match the files
+     * the CDN actually serves (e.g. every Saad al-Ghamdi surah is ~2x smaller on the CDN), which
+     * made every completed download look "partial" and fall back to streaming.
+     */
+    fun isValidCachedAudio(file: File): Boolean {
         if (!file.exists() || !file.isFile) return false
         val length = file.length()
         if (length < MIN_VALID_SIZE_BYTES) return false
-        // If the remote audio size is known, require the cached file to be at least 99% of it.
-        return audio.audioSize <= 0L || length >= (audio.audioSize * 0.99).toLong()
+        val expectedSize = readSizeMetadata(file)
+        // Files downloaded before size metadata existed were still renamed only after verification.
+        return expectedSize == null || length == expectedSize
     }
+
+    private fun readSizeMetadata(file: File): Long? = sizeMetadataFileFor(file)
+        .takeIf { it.isFile }
+        ?.readText()
+        ?.trim()
+        ?.toLongOrNull()
 
     fun isValidCachedAyahAudio(file: File): Boolean {
         if (!file.exists() || !file.isFile || file.length() < MIN_VALID_AYAH_SIZE_BYTES) return false
-        val expectedSize = sizeMetadataFileFor(file).takeIf { it.isFile }
-            ?.readText()
-            ?.trim()
-            ?.toLongOrNull()
-            ?: return false
+        val expectedSize = readSizeMetadata(file) ?: return false
         return expectedSize >= MIN_VALID_AYAH_SIZE_BYTES && file.length() == expectedSize
     }
 

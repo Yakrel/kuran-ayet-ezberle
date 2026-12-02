@@ -18,12 +18,28 @@ class AudioCachePolicyTest {
     )
 
     @Test
-    fun validCacheAcceptsDownloadedAudioEvenWhenMetadataSizeDrifts() {
+    fun validCacheIgnoresBundledAudioSizeThatDoesNotMatchTheCdnFile() {
         withTempDir { dir ->
+            // Regression: bundled audio_size for Saad al-Ghamdi is ~2x the size the CDN serves,
+            // which made every completed download look partial and fall back to streaming.
             val file = File(dir, "13-2.mp3")
             file.writeBytes(ByteArray(60 * 1024))
+            AudioCachePolicy.sizeMetadataFileFor(file).writeText((60 * 1024L).toString())
 
-            assertTrue(AudioCachePolicy.isValidCachedAudio(file, audio.copy(audioSize = 60 * 1024L + 100)))
+            assertTrue(AudioCachePolicy.isValidCachedAudio(file))
+        }
+    }
+
+    @Test
+    fun fullSurahCacheMustMatchPersistedServerSizeWhenPresent() {
+        withTempDir { dir ->
+            val file = File(dir, "13-2.mp3").also { it.writeBytes(ByteArray(60 * 1024)) }
+            val metadata = AudioCachePolicy.sizeMetadataFileFor(file)
+
+            metadata.writeText((60 * 1024L).toString())
+            assertTrue(AudioCachePolicy.isValidCachedAudio(file))
+            metadata.writeText((70 * 1024L).toString())
+            assertFalse(AudioCachePolicy.isValidCachedAudio(file))
         }
     }
 
@@ -33,18 +49,18 @@ class AudioCachePolicyTest {
             val empty = File(dir, "empty.mp3").also { it.writeBytes(ByteArray(0)) }
             val partial = File(dir, "partial.mp3").also { it.writeBytes(ByteArray(40 * 1024)) }
 
-            assertFalse(AudioCachePolicy.isValidCachedAudio(empty, audio))
-            assertFalse(AudioCachePolicy.isValidCachedAudio(partial, audio))
+            assertFalse(AudioCachePolicy.isValidCachedAudio(empty))
+            assertFalse(AudioCachePolicy.isValidCachedAudio(partial))
         }
     }
 
     @Test
-    fun unknownExpectedSizeAcceptsAnyNonEmptyFile() {
+    fun legacyDownloadWithoutSizeMetadataIsAccepted() {
         withTempDir { dir ->
             val file = File(dir, "13-2.mp3")
             file.writeBytes(ByteArray(60 * 1024))
 
-            assertTrue(AudioCachePolicy.isValidCachedAudio(file, audio.copy(audioSize = 0L)))
+            assertTrue(AudioCachePolicy.isValidCachedAudio(file))
         }
     }
 
@@ -84,7 +100,23 @@ class AudioCachePolicyTest {
             assertTrue(AudioCachePolicy.isValidCachedAyahAudio(ayah))
             metadata.writeText((11 * 1024L).toString())
             assertFalse(AudioCachePolicy.isValidCachedAyahAudio(ayah))
-            assertFalse(AudioCachePolicy.isValidCachedAudio(ayah, audio))
+            assertFalse(AudioCachePolicy.isValidCachedAudio(ayah))
+        }
+    }
+
+    @Test
+    fun shortAyahUnderEightKilobytesIsAcceptedWhenSizeMatches() {
+        withTempDir { dir ->
+            // Regression: Maher Al-Muaiqly 64 kbps 89:1 is 6268 bytes (< 8 KB).
+            val shortAyah = File(dir, "1004-89-1.mp3").also { it.writeBytes(ByteArray(6268)) }
+            AudioCachePolicy.sizeMetadataFileFor(shortAyah).writeText("6268")
+            val tiny = File(dir, "1004-89-2.mp3").also { it.writeBytes(ByteArray(512)) }
+            AudioCachePolicy.sizeMetadataFileFor(tiny).writeText("512")
+
+            assertTrue(AudioCachePolicy.isCompleteDownloadedAyahAudio(shortAyah, expectedBytes = 6268L))
+            assertTrue(AudioCachePolicy.isValidCachedAyahAudio(shortAyah))
+            assertFalse(AudioCachePolicy.isCompleteDownloadedAyahAudio(tiny, expectedBytes = 512L))
+            assertFalse(AudioCachePolicy.isValidCachedAyahAudio(tiny))
         }
     }
 

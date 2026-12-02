@@ -119,7 +119,8 @@ class AssetQuranSeeder @Inject constructor(
         }
 
     private companion object {
-        const val DATASET_VERSION = 2
+        // 3: Saad al-Ghamdi audio_size values corrected to the sizes the CDN actually serves.
+        const val DATASET_VERSION = 3
         const val KEY_DATASET_VERSION = "dataset_version"
     }
 }
